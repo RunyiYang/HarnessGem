@@ -1,0 +1,20 @@
+# Only the source package belongs in this repository.
+/*
+!/.gitignore
+!/.env.example
+!/LICENSE
+!/README.md
+!/prepare.py
+!/overlay/
+!/patches/
+.env*
+!/.env.example
+*.log
+*.pem
+*.key
+.DS_Store
+__pycache__/
+node_modules/
+uploads/
+images/
+dist/

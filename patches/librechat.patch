@@ -1,0 +1,932 @@
+diff --git a/api/app/clients/tools/manifest.json b/api/app/clients/tools/manifest.json
+index c6ffa08..6a17da1 100644
+--- a/api/app/clients/tools/manifest.json
++++ b/api/app/clients/tools/manifest.json
+@@ -70,6 +70,20 @@
+       }
+     ]
+   },
++  {
++    "name": "Nano Banana",
++    "pluginKey": "insait_generate_image",
++    "description": "Generate images through the INSAIT project.",
++    "agentsOnly": true,
++    "authConfig": []
++  },
++  {
++    "name": "Gemini Omni",
++    "pluginKey": "insait_generate_video",
++    "description": "Generate MP4 videos through the INSAIT project.",
++    "agentsOnly": true,
++    "authConfig": []
++  },
+   {
+     "name": "GitHub Compare",
+     "pluginKey": "github_compare",
+diff --git a/api/app/clients/tools/util/handleTools.js b/api/app/clients/tools/util/handleTools.js
+index fa8c3ca..74c3a8d 100644
+--- a/api/app/clients/tools/util/handleTools.js
++++ b/api/app/clients/tools/util/handleTools.js
+@@ -160,7 +160,13 @@ const loadTools = async ({
+     tavily_search_results_json: TavilySearchResults,
+   };
+ 
++  const insaitTool = async (kind) => {
++    const { createMediaTool } = await import('../../../../../insait/media.mjs');
++    return createMediaTool(kind, options.req?.user, signal);
++  };
+   const customConstructors = {
++    insait_generate_image: () => insaitTool('image'),
++    insait_generate_video: () => insaitTool('video'),
+     github_compare: () =>
+       createGitHubCompareTool({
+         config: options.req?.config?.githubCompare,
+diff --git a/api/server/controllers/AuthController.js b/api/server/controllers/AuthController.js
+index c7d4cb0..9ae83a5 100644
+--- a/api/server/controllers/AuthController.js
++++ b/api/server/controllers/AuthController.js
+@@ -66,7 +66,9 @@ const OPENID_REUSE_MAX_SESSION_AGE_MS = math(
+ 
+ const registrationController = async (req, res) => {
+   try {
+-    const response = await registerUser(req.body);
++    const response = process.env.REGISTRATION_APPROVER_ID
++      ? await registerUser(req.body, { registrationPending: true })
++      : await registerUser(req.body);
+     const { status, message } = response;
+     /** Consume the invite only once the account exists. `registerUser` returns the same
+      * 200 whether it created a user or found the email already in use, so the decision
+diff --git a/api/server/controllers/AuthController.spec.js b/api/server/controllers/AuthController.spec.js
+index 24b5425..fc59ffa 100644
+--- a/api/server/controllers/AuthController.spec.js
++++ b/api/server/controllers/AuthController.spec.js
+@@ -3067,6 +3067,20 @@ describe('registrationController - invite consumption', () => {
+     jest.clearAllMocks();
+   });
+ 
++  it('marks new public registrations pending when owner approval is configured', async () => {
++    const previous = process.env.REGISTRATION_APPROVER_ID;
++    process.env.REGISTRATION_APPROVER_ID = 'owner';
++    try {
++      registerUser.mockResolvedValue({ status: 200, message: 'ok', userCreated: true });
++      const body = { name: 'Applicant' };
++      await registrationController({ body }, buildRes());
++      expect(registerUser).toHaveBeenCalledWith(body, { registrationPending: true });
++    } finally {
++      if (previous === undefined) delete process.env.REGISTRATION_APPROVER_ID;
++      else process.env.REGISTRATION_APPROVER_ID = previous;
++    }
++  });
++
+   it('consumes the invite once the account exists', async () => {
+     registerUser.mockResolvedValue({ status: 200, message: 'ok', userCreated: true });
+ 
+diff --git a/api/server/experimental.js b/api/server/experimental.js
+index 2f29bad..da5b255 100644
+--- a/api/server/experimental.js
++++ b/api/server/experimental.js
+@@ -703,11 +703,12 @@ if (cluster.isMaster) {
+     app.use('/api/auth', preAuthTenantMiddleware, routes.auth);
+     app.use('/api/insights', routes.insights);
+     app.use('/api/admin', routes.adminAuth);
++    app.use('/api/admin/usage', require('~/server/routes/admin/usage'));
+     app.use('/api/admin/skills', routes.adminSkills);
+     app.use('/api/admin/code-environments', routes.adminCodeEnvironments);
+     app.use('/api/code-environments', routes.codeEnvironments);
+     app.use('/api/actions', routes.actions);
+-    app.use('/api/keys', routes.keys);
++
+     app.use('/api/api-keys', routes.apiKeys);
+     app.use('/api/user', routes.user);
+     app.use('/api/search', routes.search);
+diff --git a/api/server/index.js b/api/server/index.js
+index e828539..e18013e 100644
+--- a/api/server/index.js
++++ b/api/server/index.js
+@@ -474,6 +474,7 @@ const startServer = async () => {
+   app.use('/api/auth', preAuthTenantMiddleware, routes.auth);
+   app.use('/api/insights', routes.insights);
+   app.use('/api/admin', routes.adminAuth);
++  app.use('/api/admin/usage', require('~/server/routes/admin/usage'));
+   app.use('/api/admin/config', routes.adminConfig);
+   app.use('/api/admin/code-environments', routes.adminCodeEnvironments);
+   app.use('/api/code-environments', routes.codeEnvironments);
+@@ -485,7 +486,7 @@ const startServer = async () => {
+   app.use('/api/admin/users', routes.adminUsers);
+   app.use('/api/admin/audit-log', routes.adminAuditLog);
+   app.use('/api/actions', routes.actions);
+-  app.use('/api/keys', routes.keys);
++
+   app.use('/api/api-keys', routes.apiKeys);
+   app.use('/api/user', routes.user);
+   app.use('/api/search', routes.search);
+diff --git a/api/server/middleware/requireLocalAuth.js b/api/server/middleware/requireLocalAuth.js
+index e82388f..992687d 100644
+--- a/api/server/middleware/requireLocalAuth.js
++++ b/api/server/middleware/requireLocalAuth.js
+@@ -7,6 +7,9 @@ const requireLocalAuth = (req, res, next) => {
+       logger.error('[requireLocalAuth] Error at passport.authenticate:', err);
+       return next(err);
+     }
++    if (!user && info?.code === 'REGISTRATION_PENDING') {
++      return res.status(403).json(info);
++    }
+     if (!user) {
+       logger.debug('[requireLocalAuth] Error: No user');
+       return res.status(404).send(info);
+diff --git a/api/server/routes/__tests__/auth.tenant.spec.js b/api/server/routes/__tests__/auth.tenant.spec.js
+index 1b78be5..42a9472 100644
+--- a/api/server/routes/__tests__/auth.tenant.spec.js
++++ b/api/server/routes/__tests__/auth.tenant.spec.js
+@@ -152,6 +152,25 @@ describe.each([false, true])('pre-auth tenant routes (strict=%s)', (strictMode)
+     expect(response.body.user.id).not.toBe(userA._id.toString());
+   });
+ 
++  it('resolves local usernames inside the pre-auth tenant before password checks', async () => {
++    const previous = process.env.ALLOW_USERNAME_LOGIN;
++    process.env.ALLOW_USERNAME_LOGIN = 'true';
++    try {
++      const signIn = (username) =>
++        request(app)
++          .post('/api/auth/login')
++          .set('X-Tenant-Id', 'tenant-a')
++          .send({ username, password });
++      const signedIn = await signIn(' TENANT-A ');
++      expect(signedIn.status).toBe(200);
++      expect(signedIn.body.user.username).toBe('tenant-a');
++      expect((await signIn('tenant-b')).status).toBe(404);
++    } finally {
++      if (previous == null) delete process.env.ALLOW_USERNAME_LOGIN;
++      else process.env.ALLOW_USERNAME_LOGIN = previous;
++    }
++  });
++
+   it('keeps tenant login working and does not find a platform user in that tenant', async () => {
+     const response = await request(app)
+       .post('/api/auth/login')
+diff --git a/api/server/routes/auth.js b/api/server/routes/auth.js
+index 5be34c7..8f910b2 100644
+--- a/api/server/routes/auth.js
++++ b/api/server/routes/auth.js
+@@ -1,4 +1,6 @@
+ const express = require('express');
++const { getTenantId } = require('@librechat/data-schemas');
++const { findUsers } = require('~/models');
+ const {
+   limiterCache,
+   requirePreAuthTenantContext,
+@@ -68,6 +70,30 @@ const getCloudFrontAuthCookieRefreshResult = (req, res) => {
+ };
+ 
+ const ldapAuth = !!process.env.LDAP_URL && !!process.env.LDAP_USER_SEARCH_BASE;
++// Resolve a unique local username before the existing account-ban, password and MFA checks.
++async function resolveLoginUsername(req, res, next) {
++  if (ldapAuth || process.env.ALLOW_USERNAME_LOGIN !== 'true') return next();
++  const identifier = req.body?.email ?? req.body?.username;
++  if (typeof identifier !== 'string' || !identifier.trim()) return next();
++  const value = identifier.trim().toLowerCase();
++  if (value.includes('@')) {
++    req.body.email = value;
++    return next();
++  }
++  if (value.length > 80) return res.status(404).json({ message: 'Invalid credentials.' });
++  try {
++    const matches = await findUsers(
++      { username: value, provider: 'local', tenantId: getTenantId() ?? null },
++      'email',
++      { limit: 2 },
++    );
++    if (matches.length !== 1) return res.status(404).json({ message: 'Invalid credentials.' });
++    req.body.email = matches[0].email;
++    return next();
++  } catch (err) {
++    return next(err);
++  }
++}
+ //Local
+ router.post('/logout', middleware.requireJwtAuth, logoutController);
+ router.post(
+@@ -76,6 +102,7 @@ router.post(
+   middleware.logHeaders,
+   middleware.requireSameOrigin,
+   middleware.loginLimiter,
++  resolveLoginUsername,
+   middleware.checkBan,
+   middleware.validateEmailLogin,
+   ldapAuth ? middleware.requireLdapAuth : middleware.requireLocalAuth,
+diff --git a/api/server/routes/config.js b/api/server/routes/config.js
+index 3827b06..26b5521 100644
+--- a/api/server/routes/config.js
++++ b/api/server/routes/config.js
+@@ -111,6 +111,8 @@ function buildPreLoginPayload() {
+     samlImageUrl: process.env.SAML_IMAGE_URL,
+     serverDomain: process.env.DOMAIN_SERVER || 'http://localhost:3080',
+     emailLoginEnabled,
++    registrationApprovalRequired: Boolean(process.env.REGISTRATION_APPROVER_ID),
++    usernameLoginEnabled: isEnabled(process.env.ALLOW_USERNAME_LOGIN) && !process.env.LDAP_URL,
+     registrationEnabled: !ldap?.enabled && isEnabled(process.env.ALLOW_REGISTRATION),
+     socialLoginEnabled: isEnabled(process.env.ALLOW_SOCIAL_LOGIN),
+     emailEnabled: checkEmailConfig(),
+diff --git a/api/server/routes/index.js b/api/server/routes/index.js
+index ce071e8..79d7266 100644
+--- a/api/server/routes/index.js
++++ b/api/server/routes/index.js
+@@ -40,7 +40,6 @@ const files = require('./files');
+ const share = require('./share');
+ const tags = require('./tags');
+ const auth = require('./auth');
+-const keys = require('./keys');
+ const user = require('./user');
+ const mcp = require('./mcp');
+ const rum = require('./rum');
+@@ -63,7 +62,6 @@ module.exports = {
+   adminSkills,
+   adminUsers,
+   adminAuditLog,
+-  keys,
+   apiKeys,
+   user,
+   tags,
+diff --git a/api/server/services/AuthService.js b/api/server/services/AuthService.js
+index c17532a..eb0460b 100644
+--- a/api/server/services/AuthService.js
++++ b/api/server/services/AuthService.js
+@@ -410,6 +410,9 @@ const registerUser = async (user, additionalData = {}) => {
+   }
+ 
+   const { email, password, name, username } = result.data;
++  if (isEnabled(process.env.ALLOW_USERNAME_LOGIN) && username?.includes('@')) {
++    return { status: 400, message: 'Choose a username without @.' };
++  }
+   const { provider, ...trustedAdditionalData } = additionalData ?? {};
+ 
+   let newUserId;
+@@ -476,6 +479,9 @@ const registerUser = async (user, additionalData = {}) => {
+      * without the response body revealing which of the two happened. */
+     return { status: 200, message: genericVerificationMessage, userCreated: true };
+   } catch (err) {
++    if (err?.code === 11000 && err.keyPattern?.username) {
++      return { status: 409, message: 'This username is already in use.' };
++    }
+     logger.error('[registerUser] Error in registering user:', getSafeErrorMetadata(err));
+     if (newUserId) {
+       try {
+@@ -677,6 +683,10 @@ const setCloudFrontAuthCookies = (req, res, user, options = {}) => {
+  */
+ const setAuthTokens = async (userId, res, _session = null, req = null) => {
+   try {
++    const user = await getUserById(userId);
++    if (user?.registrationPending) {
++      throw new Error('Registration awaits administrator approval.');
++    }
+     let session = _session;
+     let refreshToken;
+     let refreshTokenExpires;
+@@ -692,7 +702,6 @@ const setAuthTokens = async (userId, res, _session = null, req = null) => {
+       refreshTokenExpires = session.expiration.getTime();
+     }
+ 
+-    const user = await getUserById(userId);
+     const sessionExpiry = math(process.env.SESSION_EXPIRY, DEFAULT_SESSION_EXPIRY);
+     const token = await generateToken(user, sessionExpiry);
+ 
+diff --git a/api/strategies/jwtStrategy.js b/api/strategies/jwtStrategy.js
+index 35e8540..9b31b3b 100644
+--- a/api/strategies/jwtStrategy.js
++++ b/api/strategies/jwtStrategy.js
+@@ -46,6 +46,12 @@ const jwtLogin = () =>
+           cacheMode: getAuthUserDocCacheMode(),
+           getCacheStore: () => getLogStores(CacheKeys.AUTH_USER_DOC),
+         });
++        if (user?.registrationPending) {
++          return done(null, false, {
++            code: 'REGISTRATION_PENDING',
++            message: 'Registration awaits administrator approval.',
++          });
++        }
+         if (deleting) {
+           done(null, false, {
+             message: 'Account deletion is in progress',
+diff --git a/api/strategies/localStrategy.js b/api/strategies/localStrategy.js
+index b066c5e..b2e23c3 100644
+--- a/api/strategies/localStrategy.js
++++ b/api/strategies/localStrategy.js
+@@ -44,6 +44,13 @@ async function passportLogin(req, email, password, done) {
+       return done(null, false, { message: 'Incorrect password.' });
+     }
+ 
++    if (user.registrationPending) {
++      return done(null, false, {
++        code: 'REGISTRATION_PENDING',
++        message: 'Registration awaits administrator approval.',
++      });
++    }
++
+     await grandfatherLegacyEmailVerification({ updateUser }, user);
+ 
+     const unverifiedAllowed = isEnabled(process.env.ALLOW_UNVERIFIED_EMAIL_LOGIN);
+diff --git a/api/strategies/validators.js b/api/strategies/validators.js
+index 87fa758..646ac47 100644
+--- a/api/strategies/validators.js
++++ b/api/strategies/validators.js
+@@ -21,6 +21,7 @@ const injectionPatternsRegex = /('|--|\$ne|\$gt|\$lt|\$or|\{|\}|\*|;|<|>|\/|=)/i
+ 
+ const usernameSchema = z
+   .string()
++  .trim()
+   .min(2)
+   .max(80)
+   .refine((value) => allowedCharactersRegex.test(value), {
+diff --git a/client/src/components/Auth/LoginForm.tsx b/client/src/components/Auth/LoginForm.tsx
+index 657f507..be5eae9 100644
+--- a/client/src/components/Auth/LoginForm.tsx
++++ b/client/src/components/Auth/LoginForm.tsx
+@@ -36,7 +36,12 @@ const LoginForm: React.FC<TLoginFormProps> = ({ onSubmit, startupConfig, error,
+   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+ 
+   const { data: config } = useGetStartupConfig();
+-  const useUsernameLogin = config?.ldap?.username;
++  const useUsernameLogin = config?.ldap?.username || startupConfig?.usernameLoginEnabled;
++  const identifierLabel = startupConfig?.usernameLoginEnabled
++    ? localize('com_auth_login_identifier')
++    : config?.ldap?.username
++      ? localize('com_auth_username').replace(/ \(.*$/, '')
++      : localize('com_auth_email_address');
+   const validTheme = isDark(theme) ? 'dark' : 'light';
+   const requireCaptcha = Boolean(startupConfig.turnstile?.siteKey);
+   /** The `webauthn` token lets the browser offer a passkey inline in this field's autofill. */
+@@ -107,9 +112,11 @@ const LoginForm: React.FC<TLoginFormProps> = ({ onSubmit, startupConfig, error,
+               type="text"
+               id="email"
+               autoComplete={emailAutoComplete}
+-              aria-label={localize('com_auth_email')}
++              aria-label={identifierLabel}
+               {...register('email', {
+-                required: localize('com_auth_email_required'),
++                required: startupConfig?.usernameLoginEnabled
++                  ? localize('com_auth_login_identifier_required')
++                  : localize('com_auth_email_required'),
+                 maxLength: { value: 120, message: localize('com_auth_email_max_length') },
+                 validate: useUsernameLogin
+                   ? undefined
+@@ -120,9 +127,7 @@ const LoginForm: React.FC<TLoginFormProps> = ({ onSubmit, startupConfig, error,
+               placeholder=" "
+             />
+             <label htmlFor="email" className={floatingLabel}>
+-              {useUsernameLogin
+-                ? localize('com_auth_username').replace(/ \(.*$/, '')
+-                : localize('com_auth_email_address')}
++              {identifierLabel}
+             </label>
+           </div>
+           {renderError('email')}
+diff --git a/client/src/components/Auth/Registration.tsx b/client/src/components/Auth/Registration.tsx
+index 9541ec9..95ca63e 100644
+--- a/client/src/components/Auth/Registration.tsx
++++ b/client/src/components/Auth/Registration.tsx
+@@ -52,6 +52,7 @@ const Registration: React.FC = () => {
+     },
+     onSuccess: () => {
+       setIsSubmitting(false);
++      if (startupConfig?.registrationApprovalRequired) return;
+       setCountdown(3);
+       const timer = setInterval(() => {
+         setCountdown((prevCountdown) => {
+@@ -137,13 +138,15 @@ const Registration: React.FC = () => {
+           className="border-status-success-border bg-status-success-subtle text-text-secondary rounded-md border px-3 py-2 text-sm"
+           role="alert"
+         >
+-          {localize(
+-            startupConfig?.emailEnabled
+-              ? 'com_auth_registration_success_generic'
+-              : 'com_auth_registration_success_insecure',
+-          ) +
+-            ' ' +
+-            localize('com_auth_email_verification_redirecting', { 0: countdown.toString() })}
++          {startupConfig?.registrationApprovalRequired
++            ? localize('com_registration_submitted')
++            : localize(
++                startupConfig?.emailEnabled
++                  ? 'com_auth_registration_success_generic'
++                  : 'com_auth_registration_success_insecure',
++              ) +
++              ' ' +
++              localize('com_auth_email_verification_redirecting', { 0: countdown.toString() })}
+         </div>
+       )}
+       {!startupConfigError && !isFetching && (
+@@ -151,6 +154,7 @@ const Registration: React.FC = () => {
+           <form
+             className="mt-6"
+             aria-label="Registration form"
++            hidden={registerUser.isSuccess && startupConfig?.registrationApprovalRequired}
+             method="POST"
+             onSubmit={handleSubmit((data: TRegisterUser) =>
+               registerUser.mutate({ ...data, token: token ?? undefined }),
+@@ -168,6 +172,9 @@ const Registration: React.FC = () => {
+               },
+             })}
+             {renderInput('username', 'com_auth_username', 'text', {
++              ...(startupConfig?.usernameLoginEnabled && {
++                pattern: { value: /^[^@]+$/, message: localize('com_auth_username_no_at') },
++              }),
+               minLength: {
+                 value: 2,
+                 message: localize('com_auth_username_min_length'),
+diff --git a/client/src/components/Input/SetKeyDialog/index.ts b/client/src/components/Input/SetKeyDialog/index.ts
+index 04e9f83..37eb592 100644
+--- a/client/src/components/Input/SetKeyDialog/index.ts
++++ b/client/src/components/Input/SetKeyDialog/index.ts
+@@ -1 +1,5 @@
+-export { default as SetKeyDialog } from './SetKeyDialog';
++// HarnessGem delegates provider credentials to the operator's gateway.
++type KeyDialogProps = Parameters<typeof import('./SetKeyDialog').default>[0];
++export function SetKeyDialog(_props: KeyDialogProps): null {
++  return null;
++}
+diff --git a/client/src/components/Nav/AccountSettings.tsx b/client/src/components/Nav/AccountSettings.tsx
+index 8907a15..13b33a3 100644
+--- a/client/src/components/Nav/AccountSettings.tsx
++++ b/client/src/components/Nav/AccountSettings.tsx
+@@ -2,9 +2,10 @@ import { useState, memo, useRef } from 'react';
+ import { useSetAtom } from 'jotai';
+ import { useSetRecoilState } from 'recoil';
+ import * as Menu from '@ariakit/react/menu';
+-import { GearIcon, Avatar } from '@librechat/client';
++import { GearIcon, Avatar, TooltipAnchor } from '@librechat/client';
+ import {
+   Archive,
++  ReceiptText,
+   ChevronRight,
+   CircleHelp,
+   Files,
+@@ -114,6 +115,21 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
+ 
+   return (
+     <Menu.MenuProvider placement={collapsed ? `${railSide}-end` : undefined}>
++      {startupConfig?.adminPanelURL?.endsWith('/admin/usage') && (
++        <TooltipAnchor
++          description={localize('com_usage_title')}
++          side={railSide}
++          render={
++            <a
++              href={startupConfig.adminPanelURL}
++              aria-label={localize('com_usage_title')}
++              className="hover:bg-surface-nav-hover flex size-9 shrink-0 items-center justify-center rounded-lg"
++            >
++              <ReceiptText className="size-5" aria-hidden="true" />
++            </a>
++          }
++        />
++      )}
+       <Menu.MenuButton
+         ref={accountSettingsButtonRef}
+         aria-label={localize('com_nav_account_settings')}
+@@ -149,6 +165,15 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
+           {user?.email ?? localize('com_nav_user')}
+         </div>
+         <Menu.MenuSeparator className="bg-surface-hover -mx-1 my-1 h-px border-0" />
++        {startupConfig?.adminPanelURL && (
++          <Menu.MenuItem
++            onClick={() => openInNewTab(startupConfig.adminPanelURL!)}
++            className="select-item text-sm"
++          >
++            <ShieldCheck className="icon-md" aria-hidden="true" />
++            {localize('com_ui_admin_panel')}
++          </Menu.MenuItem>
++        )}
+         <HelpSubmenu
+           helpAndFaqURL={startupConfig?.helpAndFaqURL}
+           termsOfServiceURL={termsOfServiceUrl}
+diff --git a/client/src/components/Nav/Settings/registry.tsx b/client/src/components/Nav/Settings/registry.tsx
+index f2fc305..add8c73 100644
+--- a/client/src/components/Nav/Settings/registry.tsx
++++ b/client/src/components/Nav/Settings/registry.tsx
+@@ -47,7 +47,6 @@ import { DeleteCache } from '../SettingsTabs/Data/DeleteCache';
+ import { ManageFiles } from '../SettingsTabs/Data/ManageFiles';
+ import { smoothStreamingAtom } from '~/store/smoothStreaming';
+ import ChangeEmail from '../SettingsTabs/Account/ChangeEmail';
+-import { RevokeKeys } from '../SettingsTabs/Data/RevokeKeys';
+ import { ClearChats } from '../SettingsTabs/Data/ClearChats';
+ import { TokenCredits, AutoRefill } from './BillingControls';
+ import AdminPanel from '../SettingsTabs/General/AdminPanel';
+@@ -56,7 +55,6 @@ import ImageResize from '../SettingsTabs/Chat/ImageResize';
+ import Workspaces from '~/components/Channels/Workspaces';
+ import Passkeys from '../SettingsTabs/Account/Passkeys';
+ import { showThinkingAtom } from '~/store/showThinking';
+-import ProviderKeys from '../SettingsTabs/ProviderKeys';
+ import { STTEndpoints, TTSEndpoints } from '~/common';
+ import { showLiaAtom } from '~/components/Lia/store';
+ import { autoScrollAtom } from '~/store/autoScroll';
+@@ -740,15 +738,6 @@ export const registry: SettingEntry[] = [
+     Component: AnalyticsConsentToggle,
+   },
+   // Data controls · API keys
+-  {
+-    id: 'providerApiKeys',
+-    tab: DATA,
+-    section: 'apiKeys',
+-    labelKey: 'com_ui_settings_label_provider_api_keys',
+-    keywords: ['api', 'key', 'keys', 'provider', 'endpoint', 'credentials'],
+-    show: (ctx) => ctx.hasUserProvidedEndpoints,
+-    Component: ProviderKeys,
+-  },
+   {
+     id: 'agentApiKeys',
+     tab: DATA,
+@@ -757,13 +746,6 @@ export const registry: SettingEntry[] = [
+     show: (ctx) => ctx.hasRemoteAgents,
+     Component: ApiKeys,
+   },
+-  {
+-    id: 'revokeKeys',
+-    tab: DATA,
+-    section: 'apiKeys',
+-    labelKey: 'com_ui_settings_label_revoke_keys',
+-    Component: RevokeKeys,
+-  },
+   // Langfuse
+   {
+     id: 'langfuseConnection',
+diff --git a/client/src/hooks/AuthContext.tsx b/client/src/hooks/AuthContext.tsx
+index 970fbc3..ea6ce9f 100644
+--- a/client/src/hooks/AuthContext.tsx
++++ b/client/src/hooks/AuthContext.tsx
+@@ -83,7 +83,9 @@ const isPrerendering = (): boolean =>
+  */
+ const getLoginErrorText = (error: TResError): string | undefined => {
+   const code = error?.response?.data?.code;
+-  return code === ErrorTypes.AUTH_CROSS_ORIGIN || code === TWO_FACTOR_FEDERATED_LOGIN_BLOCKED_CODE
++  return code === ErrorTypes.AUTH_CROSS_ORIGIN ||
++    code === TWO_FACTOR_FEDERATED_LOGIN_BLOCKED_CODE ||
++    code === 'REGISTRATION_PENDING'
+     ? code
+     : error?.message;
+ };
+diff --git a/client/src/locales/en/translation.json b/client/src/locales/en/translation.json
+index 9546dff..a1a6656 100644
+--- a/client/src/locales/en/translation.json
++++ b/client/src/locales/en/translation.json
+@@ -1,4 +1,30 @@
+ {
++  "com_registration_pending": "Your account is awaiting administrator approval.",
++  "com_registration_submitted": "Registration submitted. You can sign in after the administrator approves your account.",
++  "com_registration_queue": "Pending registrations",
++  "com_registration_approve": "Approve",
++  "com_registration_none": "No registrations awaiting approval.",
++  "com_registration_approve_error": "Could not approve this account. Refresh and try again.",
++  "com_auth_login_identifier": "Username or email",
++  "com_auth_login_identifier_required": "Enter your username or email.",
++  "com_auth_username_no_at": "Choose a username without @.",
++  "com_usage_admin": "Admin",
++  "com_usage_title": "Usage & billing",
++  "com_usage_month": "Billing month (UTC)",
++  "com_usage_account": "Account / model",
++  "com_usage_accounts": "Usage by account",
++  "com_usage_input": "Input tokens",
++  "com_usage_output": "Output tokens",
++  "com_usage_images": "Images",
++  "com_usage_videos": "Videos",
++  "com_usage_estimate": "Estimated USD",
++  "com_usage_unpriced": "Unpriced records",
++  "com_usage_forbidden": "This report requires billing access.",
++  "com_usage_error": "Could not load usage. Try refreshing.",
++  "com_usage_deleted": "Deleted account",
++  "com_usage_basis": "Estimates use recorded tokens and Google Standard rates. Unpriced records are excluded. INSAIT settles the actual invoice.",
++  "com_usage_price_source": "Rate card",
++  "com_usage_updated": "Updated",
+   "com_ui_agent_actions": "Agent actions",
+   "com_ui_chat_target_failed": "Unable to load this chat’s model or agent.",
+   "com_ui_remove": "Remove",
+diff --git a/client/src/locales/zh-Hans/translation.json b/client/src/locales/zh-Hans/translation.json
+index 3316633..6d024c8 100644
+--- a/client/src/locales/zh-Hans/translation.json
++++ b/client/src/locales/zh-Hans/translation.json
+@@ -1,4 +1,31 @@
+ {
++  "com_registration_pending": "账号正在等待管理员批准。",
++  "com_registration_submitted": "注册申请已提交。管理员批准后，即可用用户名和密码登录。",
++  "com_registration_queue": "待审批注册",
++  "com_registration_approve": "批准",
++  "com_registration_none": "目前没有待审批的账号。",
++  "com_registration_approve_error": "审批失败，请刷新后重试。",
++  "com_auth_login_identifier": "用户名或邮箱",
++  "com_auth_login_identifier_required": "请输入用户名或邮箱。",
++  "com_auth_username_no_at": "用户名不能包含 @。",
++  "com_ui_admin_panel": "管理面板",
++  "com_usage_admin": "Admin",
++  "com_usage_title": "用量与账单",
++  "com_usage_month": "账期（UTC）",
++  "com_usage_account": "账号 / 模型",
++  "com_usage_accounts": "按账号统计",
++  "com_usage_input": "输入 tokens",
++  "com_usage_output": "输出 tokens",
++  "com_usage_images": "图片数",
++  "com_usage_videos": "视频数",
++  "com_usage_estimate": "预估费用（美元）",
++  "com_usage_unpriced": "待核价记录",
++  "com_usage_forbidden": "此报表需要账单查看权限。",
++  "com_usage_error": "用量读取失败，请刷新重试。",
++  "com_usage_deleted": "已删除账号",
++  "com_usage_basis": "按已记录的 tokens 和 Google 标准价估算，待核价记录单列。实际结算以 INSAIT 账单为准。",
++  "com_usage_price_source": "价格表",
++  "com_usage_updated": "更新于",
+   "chat_direction_left_to_right": "从左到右",
+   "chat_direction_right_to_left": "从右到左",
+   "com_a11y_ai_composing": "AI 仍在撰写中。",
+diff --git a/client/src/routes/index.tsx b/client/src/routes/index.tsx
+index b7c778d..2c803a7 100644
+--- a/client/src/routes/index.tsx
++++ b/client/src/routes/index.tsx
+@@ -187,6 +187,13 @@ export const router = createBrowserRouter(
+                   path: 'skills',
+                   lazy: loadSkillsView,
+                 },
++                {
++                  path: 'admin/usage',
++                  lazy: () =>
++                    importWithRecovery(() => import('./AccountUsage')).then((m) => ({
++                      Component: m.default,
++                    })),
++                },
+                 {
+                   path: 'insights',
+                   lazy: loadInsightsView,
+diff --git a/client/src/utils/getLoginError.ts b/client/src/utils/getLoginError.ts
+index 28b47f6..ccfbfcf 100644
+--- a/client/src/utils/getLoginError.ts
++++ b/client/src/utils/getLoginError.ts
+@@ -9,6 +9,8 @@ const getLoginError = (errorText: string): TranslationKeys => {
+   }
+ 
+   switch (true) {
++    case errorText === 'REGISTRATION_PENDING':
++      return 'com_registration_pending';
+     case errorText === ErrorTypes.AUTH_CROSS_ORIGIN:
+       return 'com_auth_error_login_cross_origin';
+     /** Must precede the status cases: this is also a 403, but it is not a ban. */
+diff --git a/packages/api/src/admin/index.ts b/packages/api/src/admin/index.ts
+index 00279a6..072f5a8 100644
+--- a/packages/api/src/admin/index.ts
++++ b/packages/api/src/admin/index.ts
+@@ -35,3 +35,4 @@ export type { AdminAuditLogDeps } from './auditLog';
+ export type { CascadeStep, CascadeOutcome } from './cascade';
+ export type { AdminCodeEnvironmentDeps } from './code';
+ export type { AdminAuditEmitter, AdminAuditEvent, RecordAuditEntry } from './audit';
++export { createAccountUsageHandler } from './accountUsage';
+diff --git a/packages/api/src/agents/toggles.ts b/packages/api/src/agents/toggles.ts
+index 5a76a06..4f320a6 100644
+--- a/packages/api/src/agents/toggles.ts
++++ b/packages/api/src/agents/toggles.ts
+@@ -44,7 +44,7 @@ export type EphemeralToolSource = Pick<
+ 
+ export type SpecToolSource = Pick<
+   TModelSpec,
+-  'webSearch' | 'fileSearch' | 'executeCode' | 'memory' | 'askUserQuestion'
++  'webSearch' | 'fileSearch' | 'executeCode' | 'memory' | 'askUserQuestion' | 'insaitMedia'
+ >;
+ 
+ /**
+@@ -57,7 +57,9 @@ export function resolveEphemeralTools(
+   ephemeralAgent: EphemeralToolSource | null | undefined,
+   modelSpec: SpecToolSource | null | undefined,
+ ): string[] {
+-  const tools: string[] = [];
++  const tools: string[] = modelSpec?.insaitMedia
++    ? ['insait_generate_image', 'insait_generate_video']
++    : [];
+   for (const [toggleKey, specKey] of SPEC_TOOL_TOGGLES) {
+     if (resolveSpecToolFlag(ephemeralAgent?.[toggleKey], modelSpec?.[specKey])) {
+       tools.push(TOOL_NAMES[toggleKey]);
+diff --git a/packages/api/src/tools/registry/definitions.ts b/packages/api/src/tools/registry/definitions.ts
+index 846a426..5405a1d 100644
+--- a/packages/api/src/tools/registry/definitions.ts
++++ b/packages/api/src/tools/registry/definitions.ts
+@@ -379,6 +379,44 @@ export const toolDefinitions: Record<string, ToolRegistryDefinition> = {
+     toolType: 'builtin',
+     responseFormat: oaiToolkit.image_edit_oai.responseFormat,
+   },
++  insait_generate_image: {
++    name: 'insait_generate_image',
++    description:
++      'Generate a picture. Nano Banana original = 2.5 Flash Image, Pro = 3 Pro Image, 2 = 3.1 Flash Image, 2 Lite = 3.1 Flash Lite Image, 2.1 = Nano Banana 2.1 (default).',
++    schema: {
++      type: 'object',
++      properties: {
++        prompt: { type: 'string', minLength: 1, maxLength: 12000 },
++        model: {
++          type: 'string',
++          enum: [
++            'gemini-nano-banana-2.1',
++            'gemini-3.1-flash-lite-image',
++            'gemini-3.1-flash-image',
++            'gemini-3-pro-image',
++            'gemini-2.5-flash-image',
++          ],
++        },
++      },
++      required: ['prompt'],
++    },
++    toolType: 'builtin',
++    responseFormat: 'content_and_artifact',
++  },
++  insait_generate_video: {
++    name: 'insait_generate_video',
++    description:
++      'Generate an MP4 with Gemini Omni 1.2 Flash. Return the supplied playback link in the answer.',
++    schema: {
++      type: 'object',
++      properties: {
++        prompt: { type: 'string', minLength: 1, maxLength: 12000 },
++        seconds: { type: 'integer', minimum: 3, maximum: 15 },
++      },
++      required: ['prompt'],
++    },
++    toolType: 'builtin',
++  },
+   gemini_image_gen: {
+     name: geminiToolkit.gemini_image_gen.name,
+     description: geminiToolkit.gemini_image_gen.description,
+diff --git a/packages/api/src/utils/tokens.spec.ts b/packages/api/src/utils/tokens.spec.ts
+index 8f4d69b..e23fe13 100644
+--- a/packages/api/src/utils/tokens.spec.ts
++++ b/packages/api/src/utils/tokens.spec.ts
+@@ -250,6 +250,13 @@ describe('Gemini 4 Argon', () => {
+   });
+ });
+ 
++it.each(['gemini-4-carbon', 'gemini-4-neon'])(
++  'uses the advertised context window for %s',
++  (model) => {
++    expect(getModelMaxTokens(model, EModelEndpoint.google)).toBe(1048576);
++  },
++);
++
+ describe('Qwen3.5 and later generations', () => {
+   it('resolves 262K for the vLLM model id that regressed to the qwen3 window', () => {
+     expect(getModelMaxTokens('Qwen/Qwen3.5-397B-A17B-FP8', EModelEndpoint.openAI)).toBe(262144);
+diff --git a/packages/api/src/utils/tokens.ts b/packages/api/src/utils/tokens.ts
+index e746087..a7fd724 100644
+--- a/packages/api/src/utils/tokens.ts
++++ b/packages/api/src/utils/tokens.ts
+@@ -151,7 +151,9 @@ const googleModels = {
+   'gemini-3.8-flash': 1048576,
+   /** Shared across input, thinking and output; output is still capped by `maxOutputTokens`. */
+   'gemini-4-argon': 1048576,
++  'gemini-4-carbon': 1048576,
+   'gemini-4-hydrogen': 1048576,
++  'gemini-4-neon': 1048576,
+ };
+ 
+ const anthropicModels = {
+diff --git a/packages/data-provider/src/api-endpoints.ts b/packages/data-provider/src/api-endpoints.ts
+index f1275cc..1560dd4 100644
+--- a/packages/data-provider/src/api-endpoints.ts
++++ b/packages/data-provider/src/api-endpoints.ts
+@@ -57,6 +57,12 @@ export const health = () => `${BASE_URL}/health`;
+ export const user = () => `${BASE_URL}/api/user`;
+ export const userPreferences = () => `${user()}/preferences`;
+ 
++export const accountUsage = (month: string) =>
++  `${BASE_URL}/api/admin/usage?month=${encodeURIComponent(month)}`;
++
++export const approveRegistration = (id: string) =>
++  `${BASE_URL}/api/admin/usage/registrations/${encodeURIComponent(id)}/approve`;
++
+ export const balance = () => `${BASE_URL}/api/balance`;
+ 
+ export const userPlugins = () => `${BASE_URL}/api/user/plugins`;
+diff --git a/packages/data-provider/src/config.ts b/packages/data-provider/src/config.ts
+index c2be4b0..e4bb213 100644
+--- a/packages/data-provider/src/config.ts
++++ b/packages/data-provider/src/config.ts
+@@ -4128,6 +4128,8 @@ export type TStartupConfig = {
+   };
+   serverDomain: string;
+   emailLoginEnabled: boolean;
++  registrationApprovalRequired?: boolean;
++  usernameLoginEnabled?: boolean;
+   registrationEnabled: boolean;
+   socialLoginEnabled: boolean;
+   passwordResetEnabled: boolean;
+diff --git a/packages/data-provider/src/data-service.ts b/packages/data-provider/src/data-service.ts
+index a2778a4..2cc1ee2 100644
+--- a/packages/data-provider/src/data-service.ts
++++ b/packages/data-provider/src/data-service.ts
+@@ -37,6 +37,7 @@ import type {
+ import type { TInsightsAccessResponse, TInsightsParams, TInsightsResponse } from './types/insights';
+ import type { ScheduleMCPConsentView, ConfirmScheduleMCPConsent } from './types/scheduleConsent';
+ import type { CodeSetupAttempt, CodeSetupApprovalRequest } from './codeSetup';
++import type { AccountUsageReport } from './accountUsage';
+ import type { TFileConfig } from './file-config';
+ import type * as tl from './types/tools';
+ import type * as t from './types';
+@@ -64,6 +65,14 @@ import request from './request';
+ import * as s from './schemas';
+ import * as r from './roles';
+ 
++export function approveRegistration(id: string): Promise<{ approved: boolean }> {
++  return request.post(endpoints.approveRegistration(id), {});
++}
++
++export function getAccountUsage(month: string): Promise<AccountUsageReport> {
++  return request.get(endpoints.accountUsage(month));
++}
++
+ export function listAgentChannels(agentId: string): Promise<AgentChannel[]> {
+   return request.get(endpoints.agentChannels(agentId));
+ }
+diff --git a/packages/data-provider/src/index.ts b/packages/data-provider/src/index.ts
+index c92f8aa..26d7cfd 100644
+--- a/packages/data-provider/src/index.ts
++++ b/packages/data-provider/src/index.ts
+@@ -123,3 +123,4 @@ export * from './types/channelRuns';
+ export * from './codeSetup';
+ 
+ export * from './agents/references';
++export type { AccountUsageReport, AccountUsageTotals } from './accountUsage';
+diff --git a/packages/data-provider/src/keys.ts b/packages/data-provider/src/keys.ts
+index f6d1b71..7b10aa6 100644
+--- a/packages/data-provider/src/keys.ts
++++ b/packages/data-provider/src/keys.ts
+@@ -29,6 +29,7 @@ export enum QueryKeys {
+   passkeys = 'passkeys',
+   name = 'name', // user key name
+   models = 'models',
++  accountUsage = 'admin-account-usage',
+   balance = 'balance',
+   endpoints = 'endpoints',
+   tokenConfig = 'tokenConfig',
+diff --git a/packages/data-provider/src/models.ts b/packages/data-provider/src/models.ts
+index 4b7dcad..378c1c8 100644
+--- a/packages/data-provider/src/models.ts
++++ b/packages/data-provider/src/models.ts
+@@ -93,6 +93,7 @@ export type TModelSpec = {
+    */
+   deferLoading?: boolean | string[];
+   artifacts?: string | boolean;
++  insaitMedia?: boolean;
+   mcpServers?: string[];
+   skills?: boolean | string[];
+   subagents?: ModelSpecSubagentsConfig;
+@@ -228,6 +229,7 @@ export const tModelSpecSchema = z.object({
+   describeIntent: z.union([z.boolean(), z.array(z.string())]).optional(),
+   deferLoading: z.union([z.boolean(), z.array(z.string())]).optional(),
+   artifacts: z.union([z.string(), z.boolean()]).optional(),
++  insaitMedia: z.boolean().optional(),
+   mcpServers: z.array(z.string()).optional(),
+   skills: z.union([z.boolean(), z.array(z.string())]).optional(),
+   subagents: modelSpecSubagentsSchema.optional(),
+diff --git a/packages/data-schemas/src/index.ts b/packages/data-schemas/src/index.ts
+index 9022863..e58c694 100644
+--- a/packages/data-schemas/src/index.ts
++++ b/packages/data-schemas/src/index.ts
+@@ -223,3 +223,4 @@ export type {
+   ConversationMetadataMethods,
+   ConversationMetadataScope,
+ } from './methods/conversationMetadata';
++export { readAccountUsage } from './methods/accountUsage';
+diff --git a/packages/data-schemas/src/schema/user.ts b/packages/data-schemas/src/schema/user.ts
+index dc17862..f7dcc5a 100644
+--- a/packages/data-schemas/src/schema/user.ts
++++ b/packages/data-schemas/src/schema/user.ts
+@@ -43,6 +43,9 @@ const userSchema: Schema<IUser> = new Schema<IUser>(
+       match: [/\S+@\S+\.\S+/, 'is invalid'],
+       index: true,
+     },
++    registrationPending: Boolean,
++    registrationApprovedAt: Date,
++    registrationApprovedBy: Schema.Types.ObjectId,
+     emailVerified: {
+       type: Boolean,
+       required: true,
+@@ -247,6 +250,15 @@ const userSchema: Schema<IUser> = new Schema<IUser>(
+ );
+ 
+ userSchema.index({ email: 1, tenantId: 1 }, { unique: true });
++if (process.env.ALLOW_USERNAME_LOGIN === 'true') {
++  userSchema.index(
++    { username: 1, tenantId: 1 },
++    {
++      unique: true,
++      partialFilterExpression: { provider: 'local', username: { $type: 'string', $gt: '' } },
++    },
++  );
++}
+ userSchema.index({ role: 1, tenantId: 1 });
+ userSchema.index({ idOnTheSource: 1, openidIssuer: 1, tenantId: 1 });
+ /* Tenant first: the popular sort's only predicates are the caller's tenant and
+diff --git a/packages/data-schemas/src/types/user.ts b/packages/data-schemas/src/types/user.ts
+index 287b9cb..b9e930e 100644
+--- a/packages/data-schemas/src/types/user.ts
++++ b/packages/data-schemas/src/types/user.ts
+@@ -20,6 +20,9 @@ export interface IUser extends Document {
+   username?: string;
+   email: string;
+   emailVerified: boolean;
++  registrationPending?: boolean;
++  registrationApprovedAt?: Date;
++  registrationApprovedBy?: Types.ObjectId;
+   emailChangedAt?: Date;
+   password?: string;
+   avatar?: string;

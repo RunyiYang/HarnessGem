@@ -1,0 +1,56 @@
+version: 1.3.19
+cache: true
+secureImageLinks: true
+interface:
+  agents: { use: true, create: true }
+  mcpServers: { use: false, create: false, share: false, public: false }
+endpoints:
+  google:
+    titleModel: gemini-4-carbon
+  agents:
+    allowedProviders: [google]
+modelSpecs:
+  enforce: false
+  list:
+    - name: insait-carbon
+      label: Gemini 4 Carbon
+      softDefault: true
+      insaitMedia: true
+      skills: true
+      preset:
+        endpoint: google
+        model: gemini-4-carbon
+        promptPrefix: &instructions "Use the attached images and videos when answering. Use insait_generate_image or insait_generate_video when asked to generate media. Preserve the returned video link in your reply. If generation fails, report the error and wait for the user before retrying."
+    - name: insait-neon
+      label: Gemini 4 Neon
+      insaitMedia: true
+      skills: true
+      preset: { endpoint: google, model: gemini-4-neon, promptPrefix: *instructions }
+    - name: insait-argon
+      label: Gemini 4 Argon
+      insaitMedia: true
+      skills: true
+      preset: { endpoint: google, model: gemini-4-argon, promptPrefix: *instructions }
+    - name: insait-hydrogen
+      label: Gemini 4 Hydrogen
+      insaitMedia: true
+      skills: true
+      preset: { endpoint: google, model: gemini-4-hydrogen, promptPrefix: *instructions }
+fileConfig:
+  serverFileSizeLimit: 14
+  endpoints:
+    google: &media
+      fileLimit: 6
+      fileSizeLimit: 14
+      totalSizeLimit: 14
+      supportedMimeTypes:
+        - "image/jpeg"
+        - "image/png"
+        - "image/webp"
+        - "video/mp4"
+        - "video/webm"
+        - "text/plain"
+        - "text/markdown"
+        - "application/pdf"
+        - "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    agents: *media
